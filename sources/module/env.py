@@ -1,7 +1,15 @@
 from dotenv import load_dotenv
-from os import environ
+from os import environ, path
 
-load_dotenv('.env')
+# Пытаемся загрузить .env из нескольких мест:
+# 1. cwd (локальный запуск)
+# 2. рядом с модулем (если cwd != проект)
+_env_candidates = ['.env', path.join(path.dirname(__file__), '..', '..', '.env')]
+for _p in _env_candidates:
+    if path.isfile(_p):
+        load_dotenv(_p)
+        break
+
 
 def env_db_filename():
     return environ.get('DATABASE_FILE')
