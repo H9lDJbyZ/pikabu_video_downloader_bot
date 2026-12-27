@@ -13,6 +13,7 @@ services:
       - "../files:/files"
     command: "python bot.py"
     restart: always
+    network_mode: "host"
   downloader:
     image: pvd_bot_image:latest
     env_file:
@@ -26,8 +27,3 @@ services:
       - "../files:/files"
     command: "python downloader.py"
     restart: always
-
-# volumes:
-#   sources: "../sources"
-#   db: "../db"
-#   files: "../files"

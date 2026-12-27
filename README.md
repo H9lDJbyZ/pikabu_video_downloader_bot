@@ -7,11 +7,7 @@ $ chmod 666 db
 $ chmod 666 files
 
 ## Запуск
- $ docker build -t pvd_bot_image -f ./deploy/Dockerfile .
- $ docker compose -f ./deploy/docker-compose.yml build
- $ docker compose -f ./deploy/docker-compose.yml up -d
+ $ bash run.sh
 
- ## Литература
- https://mastergroosha.github.io/telegram-tutorial-2/
-
- install pycurl: pip install --compile --global-option="--with-openssl" --no-cache-dir pycurl 
+## Литература
+ https://mastergroosha.github.io/telegram-tutorial-2/ 

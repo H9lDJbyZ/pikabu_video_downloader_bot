@@ -15,10 +15,11 @@ from random import random
 
 logging.basicConfig(level=logging.INFO)
 
-
-bot = Bot(env_bot_token())
-dp = Dispatcher()
+BOT_TOKEN = env_bot_token()
 CH_ID = env_ch_id()
+
+bot = None
+dp = Dispatcher()
 status = {
     0: "Added",
     1: "Finding",
@@ -183,7 +184,10 @@ async def scheduler():
 
 
 async def start_bot():
-    
+    global bot
+    bot = Bot(BOT_TOKEN)
+    me = await bot.me()
+    logging.info(f'Bot started: @{me.username}')
     await dp.start_polling(bot)
 
 
