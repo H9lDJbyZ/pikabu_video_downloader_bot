@@ -111,7 +111,7 @@ async def update_status():
         return
     
     process_id, link_page, status_id, from_id, message_id = row
-    
+
     await log(f'В работе: {process_id}, статус {status_id}...')
     try:
         await bot.edit_message_text(
@@ -119,11 +119,14 @@ async def update_status():
             chat_id=from_id,
             message_id=message_id
         )
-    except TelegramBadRequest as e:
-        print(e)
-        if e.message == 'Bad Request: message to edit not found':
+    except (TelegramBadRequest, TelegramAPIError) as e:
+        msg = str(e)
+        print(msg)
+        if 'message to edit not found' in msg:
             await set_status(process_id, 13)
-        return
+        elif 'deactivated' in msg:
+            await log(f'User {from_id} deactivated, skipping process {process_id}', 'WARN')
+            await set_status(process_id, 13)
 
     if status_id == 3:
         await set_status(process_id, 4)
@@ -160,14 +163,14 @@ async def update_status():
         if ch_message is None:
             await log(f'{process_id} не был загружен в канал')
             return
-        
+
         ch_id = ch_message.message_id
         await log(f'Загрузил {ch_id}')
         file_id = await get_file_id(ch_id, link_page, process_id)
         try:
             await bot.delete_message(chat_id=from_id, message_id=message_id)
             await send_from_channel(file_id, from_id)
-        except TelegramAPIError as e:
+        except (TelegramAPIError, TelegramBadRequest) as e:
             await log(e, 'ERROR (delete and send from channel)')
             pass
 

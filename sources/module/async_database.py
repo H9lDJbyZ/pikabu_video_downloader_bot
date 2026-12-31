@@ -71,14 +71,14 @@ async def get_one_in_process():
         async with aiosqlite.connect(DB) as cx:
             async with cx.execute(
                     f'''
-                    SELECT 
+                    SELECT
                         id
                         , link_page
                         , status_id
                         , from_id
-                        , message_id 
-                    FROM {DB_TABLE_PROCESS} 
-                    WHERE status_id in (0, 1, 2, 3) 
+                        , message_id
+                    FROM {DB_TABLE_PROCESS}
+                    WHERE status_id in (3, 4)
                     LIMIT 1;'''
                 ) as cu:
                 result = await cu.fetchone()
@@ -130,6 +130,32 @@ async def db_info() -> str | None:
             for row in rows:
                 count, status = row
                 result += f'status: {status} = {count}\n'
+    except Exception as e:
+        print(e)
+    return result
+
+
+async def get_queue_429():
+    """Get items with status 429 (Too Many Requests retry queue)."""
+    async with aiosqlite.connect(DB) as cx:
+        async with cx.execute(
+            f'SELECT id, link_page, from_id FROM {DB_TABLE_PROCESS} WHERE status_id = 429;'
+        ) as cu:
+            result = await cu.fetchall()
+    return result
+
+
+async def get_process_from_id(process_id):
+    """Get from_id for a process row."""
+    result = None
+    try:
+        async with aiosqlite.connect(DB) as cx:
+            async with cx.execute(
+                f'SELECT from_id FROM {DB_TABLE_PROCESS} WHERE id = ?;', (process_id,)
+            ) as cu:
+                row = await cu.fetchone()
+        if row is not None:
+            result = row[0]
     except Exception as e:
         print(e)
     return result
