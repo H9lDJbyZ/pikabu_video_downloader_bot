@@ -4,11 +4,13 @@ import logging
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from aiogram import F
-# from aiogram.exceptions import MessageNotModified, MessageToEditNotFound, MessageToDeleteNotFound, BotBlocked, MessageCantBeDeleted, UserDeactivated
-from aiogram.exceptions import TelegramAPIError, TelegramNotFound, TelegramBadRequest
-from aiogram.types import FSInputFile, BotName
-from module.async_database import get_all_in_process, get_file_id, get_one_in_process, get_queue_len, set_status, url_exist, add_link_to_queue, get_channel_message_id, delete_from_files, db_info
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
+from aiogram.types import FSInputFile
+from module.async_database import get_file_id, get_one_in_process, get_queue_len, set_status, url_exist, add_link_to_queue, get_channel_message_id, delete_from_files, db_info, is_link_deleted, delete_from_process, is_link_in_queue
 from module.log import log
+from module.messages import POST_DELETED_TEXT, POST_TOO_BIG_TEXT, POST_UPLOAD_ERROR_TEXT, POST_ALREADY_QUEUED_TEXT
+from module.url import normalize_url
 from module.env import env_ch_id, env_bot_token, env_bot_version, env_bot_filespath
 import cv2
 from random import random
@@ -16,16 +18,30 @@ from random import random
 logging.basicConfig(level=logging.INFO)
 
 
-bot = Bot(env_bot_token())
+session = AiohttpSession(timeout=60)
+bot = Bot(env_bot_token(), session=session)
 dp = Dispatcher()
 CH_ID = env_ch_id()
-status = {
-    0: "Added",
-    1: "Finding",
-    2: "Downloading",
-    3: "Downloaded",
-    4: "Uploading"
-}
+FILES_PATH = env_bot_filespath()
+
+
+async def retry_telegram_call(coro_func, *args, max_retries=3, **kwargs):
+    """Retry Telegram API call on network errors and flood control."""
+    attempt = 0
+    while True:
+        try:
+            return await coro_func(*args, **kwargs)
+        except TelegramRetryAfter as e:
+            await log(f'Flood control, ждём {e.retry_after}с', 'WARN')
+            await asyncio.sleep(e.retry_after)
+        except TelegramNetworkError as e:
+            attempt += 1
+            if attempt >= max_retries:
+                await log(f'Telegram API failed after {max_retries} retries: {e}', 'ERROR')
+                raise
+            wait_time = 5 * attempt
+            await log(f'Telegram API timeout, retry {attempt}/{max_retries} in {wait_time}s', 'WARN')
+            await asyncio.sleep(wait_time)
 
 
 def delete_files(id):
@@ -33,19 +49,34 @@ def delete_files(id):
     fn_mp4 = f'{FILES_PATH}/{id}.mp4'
     if os.path.exists(fn_html):
         os.remove(fn_html)
-    if os.path.exists(fn_mp4):        
+    if os.path.exists(fn_mp4):
         os.remove(fn_mp4)
+
+
+async def notify_user(from_id, message_id, text):
+    try:
+        # Уведомление best-effort: не тормозим конвейер долгими таймаутами
+        await retry_telegram_call(
+            bot.edit_message_text,
+            chat_id=from_id,
+            message_id=message_id,
+            text=text,
+            request_timeout=20
+        )
+    except Exception as e:
+        await log(f'Не удалось уведомить {from_id}: {e}', 'WARN')
 
 
 @dp.message(Command('start'))
 async def cmd_start(message: types.Message):
-    await message.reply(f'Пришли ТОЛЬКО ссылку на пост Пикабу с видео\nОчередь: {await get_queue_len()}')
+    # answer вместо reply: пользователь может удалить своё сообщение до ответа бота
+    await retry_telegram_call(message.answer, f'Пришли ТОЛЬКО ссылку на пост Пикабу с видео\nОчередь: {await get_queue_len()}')
 
 
 @dp.message(Command('info'))
 async def cmd_info(message: types.Message):
-    
-    await message.reply(
+    await retry_telegram_call(
+        message.answer,
         f'''version: {env_bot_version()}\n
         {await db_info()}\n
         '''
@@ -54,52 +85,60 @@ async def cmd_info(message: types.Message):
 
 @dp.message(F.text)
 async def any_text(message: types.Message):
-    if message.entities is None: 
+    if message.entities is None:
         return
-    if message.entities[0].type != 'url':
+    # Ссылка может быть не первой сущностью (например, перед ней жирный текст)
+    url_entity = next((e for e in message.entities if e.type == 'url'), None)
+    if url_entity is None:
         return
-    url = message.entities[0].extract_from(message.text)
+    url = url_entity.extract_from(message.text)
 
     if not url.startswith('https://pikabu.ru/story/'):
-        await message.answer('Это ссылка не на пост Пикабу, а что-то ещё...')
+        await retry_telegram_call(message.answer, 'Это ссылка не на пост Пикабу, а что-то ещё...')
         return
-    
-    # Отрезаем хвост урла с параметрами 
-    pos_question = url.find('?')
-    if pos_question != -1:
-        url = url[:pos_question]
-    
-    # await message.answer(url)
-    bot_message = await message.answer('Работаем...')
-    
+
+    # Отрезаем #fragment, ?query и хвостовой слэш — иначе одна ссылка считается разными
+    url = normalize_url(url)
+
+    if await is_link_deleted(url):
+        await retry_telegram_call(message.answer, POST_DELETED_TEXT)
+        return
+
+    if await is_link_in_queue(url):
+        await retry_telegram_call(message.answer, POST_ALREADY_QUEUED_TEXT)
+        return
+
+    bot_message = await retry_telegram_call(message.answer, 'Работаем...')
+
     from_id = message.from_user.id
-    
+
     file_id = await url_exist(url)
     if file_id is None:
         await add_link_to_queue(url, from_id, bot_message.message_id)
-        await bot_message.edit_text(f'Добавлено в очередь\nВ очереди {await get_queue_len()}, придётся немного подождать')
+        await retry_telegram_call(bot_message.edit_text, f'Добавлено в очередь\nВ очереди {await get_queue_len()}, придётся немного подождать')
     else:
-        await bot_message.delete()
+        await retry_telegram_call(bot_message.delete)
         await send_from_channel(file_id, from_id)
             
 
 
 async def send_from_channel(file_id, from_id):
     message_id = await get_channel_message_id(file_id)
+    if message_id is None:
+        await log(f'files id={file_id} исчез из БД, пересылка невозможна', 'WARN')
+        return
     try:
-        await bot.forward_message(
-                    chat_id=from_id,
-                    from_chat_id=CH_ID,
-                    message_id=message_id
-                )
+        await retry_telegram_call(
+            bot.forward_message,
+            chat_id=from_id,
+            from_chat_id=CH_ID,
+            message_id=message_id
+        )
     except TelegramBadRequest as e:
-        if e.message == 'Bad Request: MESSAGE_ID_INVALID': # не найдено на канале
-            bot_message = await bot.send_message(
-                from_id, 'oops, i did it again'
-            )
-            # Удалить из бд
+        if 'MESSAGE_ID_INVALID' in str(e) or 'message to forward not found' in str(e):
+            # Видео не найдено на канале — удалить из кэша и поставить в очередь заново
+            bot_message = await retry_telegram_call(bot.send_message, from_id, 'oops, i did it again')
             url = await delete_from_files(file_id)
-            # Добавить в очередь на загрузку
             if url is not None:
                 await add_link_to_queue(url, from_id, bot_message.message_id)
             
@@ -109,12 +148,14 @@ async def update_status():
     row = await get_one_in_process()
     if row is None:
         return
-    
+
     process_id, link_page, status_id, from_id, message_id = row
 
     await log(f'В работе: {process_id}, статус {status_id}...')
+    user_gone = False
     try:
-        await bot.edit_message_text(
+        await retry_telegram_call(
+            bot.edit_message_text,
             text=f'{link_page}\nСтатус: {status_id}\nОчередь: {await get_queue_len()}\n{random()}',
             chat_id=from_id,
             message_id=message_id
@@ -124,40 +165,63 @@ async def update_status():
         print(msg)
         if 'message to edit not found' in msg:
             await set_status(process_id, 13)
+            user_gone = True
         elif 'deactivated' in msg:
             await log(f'User {from_id} deactivated, skipping process {process_id}', 'WARN')
             await set_status(process_id, 13)
+            user_gone = True
 
-    if status_id == 3:
+    # Статус 4 тоже обрабатываем: если бот упал посреди загрузки, строка не должна висеть вечно
+    if status_id in (3, 4):
         await set_status(process_id, 4)
+
+        # Пока скачивали/ждали, эту ссылку мог загрузить другой элемент — не плодим дубликаты на канале
+        existing_file_id = await url_exist(link_page)
+        if existing_file_id is not None:
+            await log(f'{link_page} уже на канале, пересылаем без повторной загрузки')
+            delete_files(process_id)
+            await delete_from_process(process_id)
+            if not user_gone:
+                await send_from_channel(existing_file_id, from_id)
+            return
+
         filename = f'{FILES_PATH}/{process_id}.mp4'
         if not os.path.exists(filename):
             await log(f'{filename} не найден', 'WARN')
             await set_status(process_id, 7)
+            await notify_user(from_id, message_id, POST_UPLOAD_ERROR_TEXT)
             return
         filesize = os.stat(filename).st_size / (1024 * 1024)
         if filesize >= 50:
             await set_status(process_id, 5)
+            delete_files(process_id)
+            await notify_user(from_id, message_id, POST_TOO_BIG_TEXT)
             return
         await log(f'Загружаю на канал {filename}')
         cv2video = cv2.VideoCapture(filename)
         height = cv2video.get(cv2.CAP_PROP_FRAME_HEIGHT)
         width  = cv2video.get(cv2.CAP_PROP_FRAME_WIDTH)
-        # TODO получить продолжительность видео и передавать её в тг при загрузке
-        # dur = cv2video.get(cv2.CAP_PROP_)
+        fps = cv2video.get(cv2.CAP_PROP_FPS)
+        frame_count = cv2video.get(cv2.CAP_PROP_FRAME_COUNT)
+        cv2video.release()
+        duration = int(frame_count / fps) if fps > 0 and frame_count > 0 else None
         ch_message = None
         try:
-            bot_me = await bot.get_me()
-            ch_message = await bot.send_video(
+            bot_me = await retry_telegram_call(bot.get_me)
+            ch_message = await retry_telegram_call(
+                bot.send_video,
                 chat_id=CH_ID,
                 video=FSInputFile(path=filename),
-                caption=f'{link_page}\n@{bot_me.username}', # TODO добавить ссылку на бота
+                caption=f'{link_page}\n@{bot_me.username}',
                 height=height,
-                width=width
+                width=width,
+                duration=duration,
+                request_timeout=300
             )
         except Exception as e:
             await set_status(process_id, 10)
             await log(e, 'ERROR on uploading')
+            await notify_user(from_id, message_id, POST_UPLOAD_ERROR_TEXT)
         delete_files(process_id)
 
         if ch_message is None:
@@ -167,27 +231,43 @@ async def update_status():
         ch_id = ch_message.message_id
         await log(f'Загрузил {ch_id}')
         file_id = await get_file_id(ch_id, link_page, process_id)
+        if user_gone:
+            return
+        # Удаление не должно блокировать пересылку видео пользователю
         try:
-            await bot.delete_message(chat_id=from_id, message_id=message_id)
-            await send_from_channel(file_id, from_id)
+            await retry_telegram_call(bot.delete_message, chat_id=from_id, message_id=message_id)
         except (TelegramAPIError, TelegramBadRequest) as e:
-            await log(e, 'ERROR (delete and send from channel)')
-            pass
+            await log(f'Не удалось удалить сообщение {message_id}: {e}', 'WARN')
+        try:
+            await send_from_channel(file_id, from_id)
+        except TelegramNetworkError as e:
+            await log(f'Пересылка не удалась, повтор через 5с: {e}', 'WARN')
+            await asyncio.sleep(5)
+            await send_from_channel(file_id, from_id)
 
 
 async def scheduler():
     while True:
         try:
-            # await update_status()
             await update_status()
+        except TelegramNetworkError as e:
+            await log(f'Telegram API timeout, retrying in 5s: {e}', 'WARN')
+            await asyncio.sleep(5)
         except Exception as e:
             await log(e, 'ERROR (scheduler)')
         await asyncio.sleep(2)
 
 
 async def start_bot():
-    
-    await dp.start_polling(bot)
+    # bot.me() внутри start_polling не защищён ретраями aiogram:
+    # при таймауте на старте весь процесс падает — перезапускаем polling сами
+    while True:
+        try:
+            await dp.start_polling(bot)
+            return
+        except TelegramNetworkError as e:
+            await log(f'Polling упал на сетевой ошибке, перезапуск через 10с: {e}', 'WARN')
+            await asyncio.sleep(10)
 
 
 async def main():
@@ -198,5 +278,4 @@ async def main():
 
 if __name__ == "__main__":
     print(f'env_bot_version {env_bot_version()}')
-    FILES_PATH = env_bot_filespath()
     asyncio.run(main())
